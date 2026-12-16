@@ -1,5 +1,6 @@
 #include <deque>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -82,16 +83,22 @@ private:
 
 class PostingExternalBufferFactory : public ExternalBufferFactory {
 public:
-  using ExternalBufferFactory::createBuffer;
   ExternalBufferPtr createBuffer(Event::Dispatcher& dispatcher) override {
+    return createBuffer(dispatcher, std::nullopt);
+  }
+  ExternalBufferPtr createBuffer(Event::Dispatcher& dispatcher,
+                                 std::optional<uint64_t> content_length) override {
     auto buffer = std::make_unique<PostingExternalBuffer>(dispatcher);
     last_ = buffer.get();
+    last_content_length_ = content_length;
     ++create_calls_;
     return buffer;
   }
 
   // The most recently created buffer (owned by the BufferManager under test).
   PostingExternalBuffer* last_{nullptr};
+  // Content-length hint passed to the most recent createBuffer() call.
+  std::optional<uint64_t> last_content_length_;
   // Counted so a test can assert that a payload within the in-memory limit creates no store.
   int create_calls_{0};
 };
@@ -1385,6 +1392,88 @@ TEST_F(BufferManagerTest, SubThresholdPendingFlushedWhenExternalChargerPausesIng
   // KiB and the source resumes instead of deadlocking at 30 KiB > 20 KiB.
   EXPECT_FALSE(bridge_->ingestPaused());
   EXPECT_EQ(bridge_->resume_source_calls_, 1);
+}
+
+// When offloading starts before end_stream, a valid size_hint is forwarded to createBuffer().
+TEST_F(BufferManagerTest, ForwardsSizeHintWhenOffloadingBeforeEndStream) {
+  manager_config_.max_in_memory_bytes = 32;
+  manager_config_.size_hint = 100;
+  resetManager(posting_factory_);
+
+  Buffer::OwnedImpl chunk1(std::string(20, 'a'));
+  manager_->onData(chunk1, /*end_stream=*/false);
+  EXPECT_EQ(posting_factory_.create_calls_, 0);
+
+  Buffer::OwnedImpl chunk2(std::string(20, 'b'));
+  manager_->onData(chunk2, /*end_stream=*/false);
+  ASSERT_EQ(posting_factory_.create_calls_, 1);
+  EXPECT_EQ(posting_factory_.last_content_length_, 100);
+}
+
+// When offloading starts before end_stream without a size_hint, createBuffer() receives nullopt.
+TEST_F(BufferManagerTest, OmitsSizeHintWhenUnsetBeforeEndStream) {
+  manager_config_.max_in_memory_bytes = 32;
+  resetManager(posting_factory_);
+
+  Buffer::OwnedImpl chunk(std::string(40, 'a'));
+  manager_->onData(chunk, /*end_stream=*/false);
+  ASSERT_EQ(posting_factory_.create_calls_, 1);
+  EXPECT_EQ(posting_factory_.last_content_length_, std::nullopt);
+}
+
+// When the frame that crosses max_in_memory_bytes carries end_stream, the exact total payload size
+// is known and passed to createBuffer() even without a caller-provided size_hint.
+TEST_F(BufferManagerTest, UsesExactLengthWhenOffloadingOnEndStreamWithoutHint) {
+  manager_config_.max_in_memory_bytes = 32;
+  resetManager(posting_factory_);
+
+  Buffer::OwnedImpl chunk1(std::string(20, 'a'));
+  manager_->onData(chunk1, /*end_stream=*/false);
+  EXPECT_EQ(posting_factory_.create_calls_, 0);
+
+  Buffer::OwnedImpl chunk2(std::string(25, 'b'));
+  manager_->onData(chunk2, /*end_stream=*/true);
+  ASSERT_EQ(posting_factory_.create_calls_, 1);
+  EXPECT_EQ(posting_factory_.last_content_length_, 45);
+}
+
+// When the frame that crosses max_in_memory_bytes carries end_stream, the exact buffered byte
+// count takes precedence over a disagreeing size_hint.
+TEST_F(BufferManagerTest, PrefersExactLengthOverStaleSizeHintOnEndStream) {
+  manager_config_.max_in_memory_bytes = 32;
+  manager_config_.size_hint = 200;
+  resetManager(posting_factory_);
+
+  Buffer::OwnedImpl body(std::string(50, 'a'));
+  manager_->onData(body, /*end_stream=*/true);
+  ASSERT_EQ(posting_factory_.create_calls_, 1);
+  EXPECT_EQ(posting_factory_.last_content_length_, 50);
+}
+
+// A size_hint smaller than the bytes already buffered at spill time is provably inconsistent and
+// is dropped so createBuffer() receives nullopt.
+TEST_F(BufferManagerTest, DropsSizeHintSmallerThanBufferedBytes) {
+  manager_config_.max_in_memory_bytes = 32;
+  manager_config_.size_hint = 40;
+  resetManager(posting_factory_);
+
+  Buffer::OwnedImpl chunk(std::string(50, 'a'));
+  manager_->onData(chunk, /*end_stream=*/false);
+  ASSERT_EQ(posting_factory_.create_calls_, 1);
+  EXPECT_EQ(posting_factory_.last_content_length_, std::nullopt);
+}
+
+// A size_hint equal to the bytes buffered before end_stream (e.g. when an empty terminal frame or
+// trailers follow) is still valid and forwarded.
+TEST_F(BufferManagerTest, ForwardsSizeHintEqualToBufferedBytesBeforeEndStream) {
+  manager_config_.max_in_memory_bytes = 32;
+  manager_config_.size_hint = 50;
+  resetManager(posting_factory_);
+
+  Buffer::OwnedImpl chunk(std::string(50, 'a'));
+  manager_->onData(chunk, /*end_stream=*/false);
+  ASSERT_EQ(posting_factory_.create_calls_, 1);
+  EXPECT_EQ(posting_factory_.last_content_length_, 50);
 }
 
 } // namespace

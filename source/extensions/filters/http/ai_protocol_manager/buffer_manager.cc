@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <optional>
 #include <utility>
 
 #include "source/common/buffer/buffer_impl.h"
@@ -76,7 +77,7 @@ void BufferManager::onData(Buffer::Instance& data, bool end_stream) {
     }
     ENVOY_LOG(debug, "ai_protocol_manager: offloading, {} bytes exceeds the in-memory limit of {}",
               pending_.length(), config_.max_in_memory_bytes);
-    buffer_ = buffer_factory_.createBuffer(bridge_.dispatcher());
+    buffer_ = buffer_factory_.createBuffer(bridge_.dispatcher(), resolveSizeHint());
     // Everything held so far now needs a write to become readable, so all of it counts.
     bridge_.addUnacked(pending_.length());
     maybeIssueWrite();
@@ -164,6 +165,18 @@ bool BufferManager::allBytesReadable() const {
   // read may not be issued until the queue has drained into it: the store counts only acknowledged
   // writes, so a read past that point would be out of range.
   return buffer_ == nullptr || (!write_in_flight_ && pending_.length() == 0);
+}
+
+std::optional<uint64_t> BufferManager::resolveSizeHint() const {
+  if (end_stream_seen_) {
+    // The complete payload is already in pending_, so its exact byte count is known regardless of
+    // whether the caller provided a hint.
+    return pending_.length();
+  }
+  if (config_.size_hint.has_value() && *config_.size_hint >= pending_.length()) {
+    return config_.size_hint;
+  }
+  return std::nullopt;
 }
 
 void BufferManager::maybeIssueWrite() {

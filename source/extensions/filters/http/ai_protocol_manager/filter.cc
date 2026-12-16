@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <memory>
+#include <optional>
 
 #include "envoy/common/exception.h"
 #include "envoy/data/ai/v3/token_usage.pb.h"
@@ -43,6 +44,23 @@ constexpr uint32_t DefaultMaxJsonBodySize = 4 * 1024 * 1024;
 // Far above ordinary streams (hundreds to low thousands of events) while
 // bounding the parse work a lifetime event flood can extract; see the proto.
 constexpr uint32_t DefaultMaxParsedSseEvents = 65536;
+
+// Parses a valid non-negative Content-Length header when Transfer-Encoding is absent. Per
+// RFC 9112 Section 6.3, Transfer-Encoding overrides Content-Length when both appear.
+std::optional<uint64_t> parseRequestContentLength(const Http::RequestHeaderMap& headers) {
+  if (headers.TransferEncoding() != nullptr || headers.ContentLength() == nullptr) {
+    return std::nullopt;
+  }
+  const absl::string_view value = headers.getContentLengthValue();
+  if (value.empty()) {
+    return std::nullopt;
+  }
+  uint64_t content_length = 0;
+  if (!absl::SimpleAtoi(value, &content_length)) {
+    return std::nullopt;
+  }
+  return content_length;
+}
 
 // HTTP Content-Type is case-insensitive and may carry parameters
 // (`application/json; charset=utf-8`).
@@ -417,8 +435,10 @@ Http::FilterHeadersStatus AiProtocolManagerFilter::decodeHeaders(Http::RequestHe
   // A request small enough to stay within the in-memory threshold (the stream's decoder buffer
   // limit by default, or the configured max_in_memory_bytes cap) is held in memory and replayed
   // from there without storage IO. Past that point it spills to the external buffer.
-  decode_manager_ = std::make_shared<BufferManager>(BufferManager::Config{max_in_memory_bytes},
-                                                    config_->bufferFactory(), *decode_bridge_);
+  decode_manager_ = std::make_shared<BufferManager>(
+      BufferManager::Config{.max_in_memory_bytes = max_in_memory_bytes,
+                            .size_hint = parseRequestContentLength(headers)},
+      config_->bufferFactory(), *decode_bridge_);
 
   // Pin the headers so routing and admission filters do not act on them before
   // the payload is offloaded. decodeData() still fires while iteration is stopped

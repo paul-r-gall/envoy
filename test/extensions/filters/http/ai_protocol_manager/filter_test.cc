@@ -41,12 +41,18 @@ public:
     bool end_stream;
   };
 
-  using ExternalBufferFactory::createBuffer;
   ExternalBufferPtr createBuffer(Event::Dispatcher& dispatcher) override {
-    return std::make_unique<RecordingBuffer>(inner_.createBuffer(dispatcher), writes_);
+    return createBuffer(dispatcher, std::nullopt);
+  }
+  ExternalBufferPtr createBuffer(Event::Dispatcher& dispatcher,
+                                 std::optional<uint64_t> content_length) override {
+    size_hints_.push_back(content_length);
+    return std::make_unique<RecordingBuffer>(inner_.createBuffer(dispatcher, content_length),
+                                             writes_);
   }
 
   std::vector<Write> writes_;
+  std::vector<std::optional<uint64_t>> size_hints_;
 
 private:
   class RecordingBuffer : public ExternalBuffer {
@@ -417,6 +423,138 @@ TEST_F(AiProtocolManagerFilterTest, FinalFrameEndStreamReachesStoreInOneWrite) {
   EXPECT_TRUE(recording->writes_[0].end_stream);
   EXPECT_TRUE(injected_end_stream_);
   EXPECT_EQ(injected_.toString(), chunk);
+}
+
+// A valid request Content-Length is forwarded as the ExternalBuffer size hint when spilling
+// across multiple data frames.
+TEST_F(AiProtocolManagerFilterTest, ForwardsValidContentLengthAsSizeHint) {
+  auto recording = std::make_shared<RecordingExternalBufferFactory>();
+  factory_ = recording;
+  ON_CALL(callbacks_, bufferLimit()).WillByDefault(testing::Return(32));
+  createFilter(/*parse_unconfigured_routes=*/true);
+
+  request_headers_ = requestHeaders();
+  request_headers_.setContentLength(100);
+  ASSERT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
+            Http::FilterHeadersStatus::StopIteration);
+
+  Buffer::OwnedImpl chunk1(std::string(40, 'a'));
+  EXPECT_EQ(filter_->decodeData(chunk1, /*end_stream=*/false),
+            Http::FilterDataStatus::StopIterationNoBuffer);
+  ASSERT_EQ(recording->size_hints_.size(), 1);
+  EXPECT_EQ(recording->size_hints_[0], 100);
+
+  Buffer::OwnedImpl chunk2(std::string(60, 'b'));
+  EXPECT_EQ(filter_->decodeData(chunk2, /*end_stream=*/true),
+            Http::FilterDataStatus::StopIterationNoBuffer);
+  drain();
+  EXPECT_TRUE(injected_end_stream_);
+  EXPECT_EQ(injected_.length(), 100);
+}
+
+// Lowering max_in_memory_bytes below decoderBufferLimit() still forwards Content-Length when the
+// configured spill threshold is crossed before end_stream.
+TEST_F(AiProtocolManagerFilterTest, ForwardsContentLengthWhenSpillingViaMaxInMemoryBytes) {
+  auto recording = std::make_shared<RecordingExternalBufferFactory>();
+  factory_ = recording;
+  ON_CALL(callbacks_, bufferLimit()).WillByDefault(testing::Return(1024));
+  createFilter(/*parse_unconfigured_routes=*/true, /*inline_string_threshold_bytes=*/0,
+               /*max_in_memory_bytes=*/64);
+
+  request_headers_ = requestHeaders();
+  request_headers_.setContentLength(200);
+  ASSERT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
+            Http::FilterHeadersStatus::StopIteration);
+
+  Buffer::OwnedImpl chunk1(std::string(80, 'a'));
+  EXPECT_EQ(filter_->decodeData(chunk1, /*end_stream=*/false),
+            Http::FilterDataStatus::StopIterationNoBuffer);
+  ASSERT_EQ(recording->size_hints_.size(), 1);
+  EXPECT_EQ(recording->size_hints_[0], 200);
+
+  Buffer::OwnedImpl chunk2(std::string(120, 'b'));
+  EXPECT_EQ(filter_->decodeData(chunk2, /*end_stream=*/true),
+            Http::FilterDataStatus::StopIterationNoBuffer);
+  drain();
+  EXPECT_TRUE(injected_end_stream_);
+  EXPECT_EQ(injected_.length(), 200);
+}
+
+// Without Content-Length, a multi-frame stream that spills before end_stream passes nullopt.
+TEST_F(AiProtocolManagerFilterTest, OmitsSizeHintWhenContentLengthMissing) {
+  auto recording = std::make_shared<RecordingExternalBufferFactory>();
+  factory_ = recording;
+  ON_CALL(callbacks_, bufferLimit()).WillByDefault(testing::Return(32));
+  createFilter(/*parse_unconfigured_routes=*/true);
+
+  request_headers_ = requestHeaders();
+  ASSERT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
+            Http::FilterHeadersStatus::StopIteration);
+
+  Buffer::OwnedImpl chunk1(std::string(40, 'a'));
+  EXPECT_EQ(filter_->decodeData(chunk1, /*end_stream=*/false),
+            Http::FilterDataStatus::StopIterationNoBuffer);
+  ASSERT_EQ(recording->size_hints_.size(), 1);
+  EXPECT_EQ(recording->size_hints_[0], std::nullopt);
+}
+
+// Per RFC 9112 Section 6.3, Transfer-Encoding overrides Content-Length when both are present.
+TEST_F(AiProtocolManagerFilterTest, IgnoresContentLengthWhenTransferEncodingPresent) {
+  auto recording = std::make_shared<RecordingExternalBufferFactory>();
+  factory_ = recording;
+  ON_CALL(callbacks_, bufferLimit()).WillByDefault(testing::Return(32));
+  createFilter(/*parse_unconfigured_routes=*/true);
+
+  request_headers_ = requestHeaders();
+  request_headers_.setContentLength(100);
+  request_headers_.setTransferEncoding("chunked");
+  ASSERT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
+            Http::FilterHeadersStatus::StopIteration);
+
+  Buffer::OwnedImpl chunk1(std::string(40, 'a'));
+  EXPECT_EQ(filter_->decodeData(chunk1, /*end_stream=*/false),
+            Http::FilterDataStatus::StopIterationNoBuffer);
+  ASSERT_EQ(recording->size_hints_.size(), 1);
+  EXPECT_EQ(recording->size_hints_[0], std::nullopt);
+}
+
+// Unparseable, negative, and overflowing Content-Length values are not forwarded.
+TEST_F(AiProtocolManagerFilterTest, IgnoresInvalidContentLengthValues) {
+  for (const absl::string_view invalid : {"", "-10", "abc", "100, 100", "18446744073709551616"}) {
+    auto recording = std::make_shared<RecordingExternalBufferFactory>();
+    factory_ = recording;
+    ON_CALL(callbacks_, bufferLimit()).WillByDefault(testing::Return(32));
+    createFilter(/*parse_unconfigured_routes=*/true);
+
+    request_headers_ = requestHeaders();
+    request_headers_.addCopy(Http::Headers::get().ContentLength, invalid);
+    ASSERT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
+              Http::FilterHeadersStatus::StopIteration);
+
+    Buffer::OwnedImpl chunk1(std::string(40, 'a'));
+    EXPECT_EQ(filter_->decodeData(chunk1, /*end_stream=*/false),
+              Http::FilterDataStatus::StopIterationNoBuffer);
+    ASSERT_EQ(recording->size_hints_.size(), 1) << "for header value: " << invalid;
+    EXPECT_EQ(recording->size_hints_[0], std::nullopt) << "for header value: " << invalid;
+  }
+}
+
+// A single final frame without Content-Length still supplies the exact buffered size to the store.
+TEST_F(AiProtocolManagerFilterTest, UsesExactSizeOnSingleFinalFrameWithoutContentLength) {
+  auto recording = std::make_shared<RecordingExternalBufferFactory>();
+  factory_ = recording;
+  ON_CALL(callbacks_, bufferLimit()).WillByDefault(testing::Return(32));
+  createFilter(/*parse_unconfigured_routes=*/true);
+
+  request_headers_ = requestHeaders();
+  ASSERT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
+            Http::FilterHeadersStatus::StopIteration);
+
+  Buffer::OwnedImpl body(std::string(100, 'a'));
+  EXPECT_EQ(filter_->decodeData(body, /*end_stream=*/true),
+            Http::FilterDataStatus::StopIterationNoBuffer);
+  ASSERT_EQ(recording->size_hints_.size(), 1);
+  EXPECT_EQ(recording->size_hints_[0], 100);
 }
 
 // Destroying the filter mid-flight cancels pending callbacks; no replay occurs.

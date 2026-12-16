@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <utility>
 
 #include "envoy/buffer/buffer.h"
@@ -67,6 +68,12 @@ public:
     // This decides only whether storage is created. Once it is, the resident footprint is bounded
     // as before, by write batching and the bridge's ingest watermark.
     uint64_t max_in_memory_bytes{0};
+
+    // Expected total payload size in bytes, if known upfront, forwarded to
+    // ExternalBufferFactory::createBuffer() when offloading begins. Ignored when the complete
+    // payload is already in memory at spill time (the exact byte count is passed instead) or when
+    // buffered bytes already exceed the hint.
+    std::optional<uint64_t> size_hint{std::nullopt};
   };
 
   // `bridge` is shared by every BufferManager on the path and must outlive them all.
@@ -140,6 +147,9 @@ private:
 
   void onWriteResumed();
   void armWriteResumeCallback();
+  // Computes the content-length hint to pass to ExternalBufferFactory::createBuffer() when
+  // spilling out of the in-memory tier.
+  std::optional<uint64_t> resolveSizeHint() const;
   // Issues a write of the queued backlog when one is warranted: no write is in
   // flight and the backlog has reached WriteFlushThreshold, the stream has ended,
   // or the source is paused. Hands the whole backlog to the buffer as a single
